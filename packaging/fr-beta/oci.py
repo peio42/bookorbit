@@ -83,7 +83,12 @@ def prepare(args):
         for layer in attestation["layers"]:
             predicate = blob(args.layout, layer, parse=True)
             assert any(subject["digest"].get("sha256") == image["digest"][7:] for subject in predicate["subject"])
-            predicates.add(predicate["predicateType"])
+            predicate_type = predicate["predicateType"]
+            predicates.add(predicate_type)
+            if args.attestation_dir:
+                args.attestation_dir.mkdir(parents=True, exist_ok=True)
+                name = "sbom" if predicate_type == "https://spdx.dev/Document" else "provenance"
+                (args.attestation_dir / f"{name}-{layer['digest'][7:19]}.json").write_bytes(blob_path(args.layout, layer["digest"]).read_bytes())
     assert "https://spdx.dev/Document" in predicates and any("slsa.dev/provenance" in item for item in predicates)
     base_index = json.loads(args.base.read_bytes())
     base_digest, = [item["digest"] for item in base_index["manifests"]
@@ -140,6 +145,7 @@ def main():
     unpack.add_argument("--arch", choices=ARCHES, required=True)
     for name in ("archive", "layout", "runtime", "metadata", "base"):
         unpack.add_argument(f"--{name}", type=Path, required=True)
+    unpack.add_argument("--attestation-dir", type=Path)
     combine = modes.add_parser("index")
     combine.add_argument("--evidence", type=Path, required=True)
     for name in ("index", "layouts", "destination"):

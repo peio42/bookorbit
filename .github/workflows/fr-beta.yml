@@ -80,7 +80,8 @@ jobs:
           mv "$RUNNER_TEMP/oci/"{node-index.json,build-inputs.txt,buildx-version.txt} evidence/
           python3 packaging/fr-beta/oci.py --source "$SOURCE_SHA" --packaging "$GITHUB_SHA" prepare \
             --arch "$ARCH" --archive "$RUNNER_TEMP/oci/image.tar" --layout "$RUNNER_TEMP/oci/layout" \
-            --runtime "$RUNNER_TEMP/oci/runtime" --metadata evidence/platform.json --base evidence/node-index.json
+            --runtime "$RUNNER_TEMP/oci/runtime" --metadata evidence/platform.json --base evidence/node-index.json \
+            --attestation-dir evidence/attestations
           skopeo copy "oci:$RUNNER_TEMP/oci/runtime:qualified" "docker-daemon:fr-beta-qualified:$ARCH"
           skopeo --version > evidence/skopeo-version.txt
       - name: Fresh install, deterministic guide, persistence and 3.13.0 upgrade
