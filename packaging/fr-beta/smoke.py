@@ -182,9 +182,10 @@ class Stack:
 
     def start_db(self):
         docker("network", "create", "--internal", self.name)
+        assert docker("network", "inspect", "-f", "{{.Internal}}", self.name).stdout.strip() == "true"
         docker("run", "-d", "--pull=never", "--name", self.db, "--network", self.name, "--network-alias", "postgres",
                "--env-file", str(self.path / "db.env"), "-v", f"{self.db_volume}:/var/lib/postgresql/data", self.db_image)
-        wait(lambda: docker("exec", self.db, "pg_isready", "-U", "bookorbit", "-d", "bookorbit", check=False).returncode == 0, "PostgreSQL")
+        wait(lambda: docker("exec", self.db, "pg_isready", "-h", "127.0.0.1", "-U", "bookorbit", "-d", "bookorbit", check=False).returncode == 0, "PostgreSQL")
         assert int(self.sql("show server_version_num")) // 10000 == PG_VERSION
 
     def start_app(self, image):

@@ -2,9 +2,9 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
-import shutil
 import tarfile
 
 INDEX = "application/vnd.oci.image.index.v1+json"
@@ -122,7 +122,7 @@ def summarize(args):
                     raise ValueError("Unexpected OCI blob")
                 target = blob_path(destination, f"sha256:{file.name}")
                 if not target.exists():
-                    shutil.copyfile(file, target)
+                    os.link(file, target)
         for descriptor in descriptors:
             manifest = blob(destination, descriptor, parse=True)
             blob(destination, manifest["config"])

@@ -1,12 +1,13 @@
 # Story Guides FR beta build
 
-This is downstream packaging for an unofficial modified version of the upstream application. Application source is pinned to [16ffe2c8bfcded642937c5e46ab0fa68835b5e0f](https://github.com/peio42/bookorbit/tree/16ffe2c8bfcded642937c5e46ab0fa68835b5e0f). The running image records the exact packaging commit separately in its OCI labels. The app builds from a Git archive of the pinned implementation using its original Dockerfile and Frozen pnpm workspace dependencies. Upstream license, copyright and attribution notices accompany the image. Obtain distribution clearance before enabling release. The original source includes upstream branding and its own legal links, so the build-only workflow uploads qualification metadata and keeps the image on its ephemeral runner.
+This is downstream packaging for an unofficial modified version of the upstream application. Application source is pinned to [16ffe2c8bfcded642937c5e46ab0fa68835b5e0f](https://github.com/peio42/bookorbit/tree/16ffe2c8bfcded642937c5e46ab0fa68835b5e0f). The running image records the exact packaging commit separately in its OCI labels. The app builds from a Git archive of the pinned implementation using its original Dockerfile and frozen pnpm workspace dependencies. Upstream license, copyright and attribution notices accompany the image. Obtain distribution clearance before enabling release. The original source includes upstream branding and its own legal links, so the build-only workflow uploads qualification metadata and keeps the image on its ephemeral runner.
 
 ## Fresh installation after release
 
 Use Docker Engine with Compose v2. Create a fresh directory, copy this `compose.yaml` from the exact published packaging revision and create an empty `books` directory. Obtain the OCI index digest from the published qualification record, then create an owner-only `.env`. These commands generate independent local credentials. Replace the digest placeholder before starting.
 
 ```sh
+set -eu
 umask 077
 mkdir -p books
 test ! -e .env
