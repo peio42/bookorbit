@@ -38,6 +38,7 @@ jobs:
           git merge-base --is-ancestor "$SOURCE_SHA" HEAD
           git diff --exit-code "$SOURCE_SHA" HEAD -- . ':!.github/workflows/fr-beta.yml' ':!packaging/fr-beta'
           python3 -B packaging/fr-beta/test_oci.py
+          python3 -B packaging/fr-beta/test_smoke.py
           publication=$(python3 packaging/fr-beta/approval.py "$SOURCE_SHA")
           printf 'source=%s\npublication=%s\nbuildkit=%s\n' "$SOURCE_SHA" "$publication" "$BUILDKIT_IMAGE" >> "$GITHUB_OUTPUT"
 
@@ -92,7 +93,7 @@ jobs:
           docker pull --platform "linux/$ARCH" "$UPGRADE_IMAGE"
           printf '%s\n%s\n' "$PG_IMAGE" "$UPGRADE_IMAGE" > evidence/test-images.txt
           python3 packaging/fr-beta/smoke.py "fr-beta-qualified:$ARCH" "$PG_IMAGE" "$UPGRADE_IMAGE" \
-            . evidence/platform.json evidence/smoke.json
+            . evidence/platform.json evidence/smoke.json evidence/smoke-diagnostics.json
       - name: Scan image for vulnerabilities
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
@@ -120,6 +121,14 @@ jobs:
           jq -e '[.Results[]?.Secrets[]?] | length == 0' "$RUNNER_TEMP/fr-beta-secret-scan.json" >/dev/null
           printf 'Image secret scan reported zero matches.\n' > evidence/secret-scan.txt
           rm -- "$RUNNER_TEMP/fr-beta-secret-scan.json"
+      - name: Retain sanitized smoke failure diagnostics
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: smoke-diagnostics-${{ matrix.arch }}
+          path: evidence/smoke-diagnostics.json
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Retain OCI binding diagnostics even when qualification fails
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

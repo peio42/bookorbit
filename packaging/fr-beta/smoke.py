@@ -1,4 +1,5 @@
 """Disposable image qualification. The provider mode serves only scripted replies."""
+import base64
 from contextlib import contextmanager
 import gzip
 import hashlib
@@ -112,17 +113,48 @@ class Provider(BaseHTTPRequestHandler):
 
 # Send HTTP from within the tested container. The isolated bridge has no published ports.
 HTTP = """
-import json, sys, urllib.request, urllib.error, base64
-method,url,headers,body=json.load(sys.stdin)
-req=urllib.request.Request(url,method=method,headers=headers,data=body.encode() if body is not None else None)
-with urllib.request.build_opener(urllib.request.ProxyHandler({})) as client:
+import base64, json, sys, urllib.error, urllib.request
+method, url, headers, body = json.load(sys.stdin)
+req = urllib.request.Request(url, method=method, headers=headers, data=body.encode() if body is not None else None)
+client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+try:
     try:
-        reply=client.open(req,timeout=10)
+        reply = client.open(req, timeout=10)
     except urllib.error.HTTPError as error:
-        reply=error
+        reply = error
     with reply:
-        print(json.dumps([reply.status,base64.b64encode(reply.read()).decode()]))
+        print(json.dumps({"status": reply.status, "body": base64.b64encode(reply.read()).decode("ascii")}))
+except (ConnectionRefusedError, TimeoutError, urllib.error.URLError) as error:
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    if isinstance(reason, ConnectionRefusedError):
+        print(json.dumps({"transport": "connection-refused"}))
+    elif isinstance(reason, TimeoutError):
+        print(json.dumps({"transport": "timeout"}))
+    else:
+        raise
 """
+
+RETRYABLE_TRANSPORT = ("connection-refused", "timeout")
+STATES = ("created", "running", "paused", "restarting", "removing", "exited", "dead")
+HEALTH_STATES = ("none", "starting", "healthy", "unhealthy")
+HELPER_EXCEPTION = re.compile(r"^(?:[a-zA-Z_.]+\.)?(TypeError|AttributeError|ValueError|JSONDecodeError|"
+                              r"URLError|BadStatusLine|RemoteDisconnected|OSError):")
+LOG_CATEGORIES = {
+    "database-authentication": r"password authentication failed|\b28P01\b|no pg_hba\.conf entry",
+    "database-starting": r"database system is starting up|\b57P03\b",
+    "database-connectivity": r"ECONNREFUSED|ETIMEDOUT|could not (connect to|translate host name)|getaddrinfo",
+    "migration-error": r"error running migrations|migration.*(?:failed|error)|DrizzleQueryError",
+    "database-collation": r"collation version mismatch|has a collation version mismatch",
+    "database-fatal": r"\bFATAL:",
+    "filesystem-permissions": r"permission denied|EACCES|EPERM|read-only file system|not writable",
+    "environment-configuration": r"configuration validation|invalid environment|environment validation",
+    "missing-runtime-module": r"Cannot find module|MODULE_NOT_FOUND",
+    "memory-exhaustion": r"heap out of memory|out of memory",
+}
+
+
+class SmokeError(RuntimeError):
+    """A failure whose message contains only fixture-safe diagnostics."""
 
 
 def docker(*args, data=None, check=True):
@@ -136,7 +168,7 @@ def wait(condition, label, timeout=150):
         if result:
             return result
         time.sleep(2)
-    raise RuntimeError(f"Timed out waiting for {label}")
+    raise SmokeError(f"Timed out waiting for {label}")
 
 
 class Stack:
@@ -152,6 +184,7 @@ class Stack:
         self.password = secrets.token_hex(24)
         self.setup_key = secrets.token_hex(32)
         self.creds = {"username": "beta-fixture", "password": "Aa1!" + secrets.token_hex(18)}
+        self.last_http_probe = None
 
     def configure(self):
         self.path.mkdir()
@@ -185,15 +218,25 @@ class Stack:
         assert docker("network", "inspect", "-f", "{{.Internal}}", self.name).stdout.strip() == "true"
         docker("run", "-d", "--pull=never", "--name", self.db, "--network", self.name, "--network-alias", "postgres",
                "--env-file", str(self.path / "db.env"), "-v", f"{self.db_volume}:/var/lib/postgresql/data", self.db_image)
-        wait(lambda: docker("exec", self.db, "pg_isready", "-h", "127.0.0.1", "-U", "bookorbit", "-d", "bookorbit", check=False).returncode == 0, "PostgreSQL")
+        def ready():
+            self.require_running(self.db, "PostgreSQL")
+            result = docker("exec", self.db, "pg_isready", "-h", "127.0.0.1", "-U", "bookorbit", "-d", "bookorbit", check=False)
+            if result.returncode == 0:
+                return True
+            if result.returncode not in (1, 2) or not result.stdout.strip():
+                raise SmokeError("PostgreSQL readiness command failed")
+            return False
+
+        wait(ready, "PostgreSQL")
         assert int(self.sql("show server_version_num")) // 10000 == PG_VERSION
 
     def start_app(self, image):
+        self.last_http_probe = None
         docker("run", "-d", "--pull=never", "--name", self.app, "--network", self.name,
                "--env-file", str(self.path / "app.env"), "-v", f"{self.app_volume}:/data",
                "-v", f"{self.path / 'books'}:/books:ro", image)
-        wait(lambda: self.request("/api/v1/health", tolerate=True), "application health", timeout=230)
-        wait(lambda: docker("inspect", "-f", "{{.State.Health.Status}}", self.app).stdout.strip() == "healthy",
+        wait(self.application_ready, "application health", timeout=230)
+        wait(lambda: self.require_running(self.app, "application")["health"] == "healthy",
              "image healthcheck", timeout=90)
 
     def stop_app(self):
@@ -206,27 +249,113 @@ class Stack:
         docker("run", "-d", "--pull=never", "--name", self.mock, "--network", self.name, "--network-alias", "fixture",
                "--entrypoint", "python3", "-v", f"{Path(__file__).resolve()}:/tmp/smoke.py:ro", image, "/tmp/smoke.py", "provider")
 
-    def request(self, path, method="GET", body=None, token=None, expected=200, raw=False, tolerate=False, headers=None):
-        import base64
+    def container_state(self, name):
+        result = docker("container", "inspect", "-f", "{{json .State}}", name, check=False)
+        if result.returncode:
+            return None
+        state = json.loads(result.stdout)
+        if not isinstance(state, dict) or not isinstance(state.get("Health") or {}, dict):
+            raise SmokeError("Docker returned malformed container state")
+        health = (state.get("Health") or {}).get("Status", "none")
+        return {
+            "status": state["Status"] if state.get("Status") in STATES else "unknown",
+            "running": state.get("Running") is True,
+            "exit_code": state["ExitCode"] if type(state.get("ExitCode")) is int else None,
+            "oom_killed": state.get("OOMKilled") is True,
+            "health": health if health in HEALTH_STATES else "unknown",
+        }
 
+    def require_running(self, name, label):
+        state = self.container_state(name)
+        if not state or not state["running"] or state["oom_killed"]:
+            raise SmokeError(f"{label} container is unavailable or stopped")
+        return state
+
+    def application_ready(self):
+        self.require_running(self.app, "application")
+        status = self.request("/api/v1/health", startup=True)
+        if status is None:
+            return False
+        if not isinstance(status, dict) or status.get("status") != "ok":
+            self.last_http_probe = {"outcome": "invalid-health-payload", "status": 200}
+            raise SmokeError("Application returned an invalid health payload")
+        return True
+
+    def request(self, path, method="GET", body=None, token=None, expected=200, raw=False, startup=False, headers=None):
         fields = {"Accept": "application/json", **(headers or {})}
         if token:
             fields["Authorization"] = f"Bearer {token}"
         if body is not None:
             fields["Content-Type"] = "application/json"
         data = json.dumps([method, "http://127.0.0.1:3000" + path, fields, json.dumps(body) if body is not None else None])
-        result = docker("exec", "-i", self.app, "python3", "-c", HTTP, data=data, check=False)
+        try:
+            result = docker("exec", "-i", self.app, "python3", "-c", HTTP, data=data, check=False)
+        except subprocess.TimeoutExpired:
+            self.last_http_probe = {"outcome": "helper-execution-timeout"}
+            raise SmokeError("HTTP helper execution timed out") from None
         if result.returncode:
-            if tolerate:
+            self.last_http_probe = {"outcome": "helper-execution-failed", "exit_code": result.returncode}
+            messages = result.stderr.splitlines()
+            kind = HELPER_EXCEPTION.match(messages[-1]) if messages else None
+            if kind:
+                self.last_http_probe["exception_type"] = kind[1]
+            raise SmokeError("HTTP helper execution failed")
+        try:
+            envelope = json.loads(result.stdout)
+        except ValueError:
+            envelope = None
+        if isinstance(envelope, dict) and set(envelope) == {"transport"} and envelope["transport"] in RETRYABLE_TRANSPORT:
+            self.last_http_probe = {"outcome": envelope["transport"]}
+            if startup:
                 return None
-            raise RuntimeError(f"HTTP transport failed for {method} {path}")
-        status, content = json.loads(result.stdout)
-        if status != expected:
-            if tolerate:
+            raise SmokeError(f'HTTP transport reported {envelope["transport"]}')
+        if not isinstance(envelope, dict) or set(envelope) != {"status", "body"} or (
+            type(envelope["status"]) is not int or not 100 <= envelope["status"] <= 599 or not isinstance(envelope["body"], str)
+        ):
+            self.last_http_probe = {"outcome": "invalid-helper-response"}
+            raise SmokeError("HTTP helper returned a malformed response")
+        status = envelope["status"]
+        try:
+            decoded = base64.b64decode(envelope["body"], validate=True)
+        except ValueError:
+            self.last_http_probe = {"outcome": "invalid-helper-response", "status": status}
+            raise SmokeError("HTTP helper returned a malformed response body") from None
+        self.last_http_probe = {"outcome": "http-response", "status": status}
+        retry_status = startup and status == 503
+        if status != expected and not retry_status:
+            raise SmokeError(f"HTTP response status {status}, expected {expected}")
+        try:
+            data = decoded if raw else json.loads(decoded) if decoded else {}
+        except ValueError:
+            self.last_http_probe = {"outcome": "malformed-json", "status": status}
+            raise SmokeError("Application returned malformed JSON") from None
+        if retry_status:
+            if isinstance(data, dict) and data.get("status") == "error":
                 return None
-            raise RuntimeError(f"{method} {path} returned {status}, expected {expected}")
-        decoded = base64.b64decode(content)
-        return decoded if raw else json.loads(decoded) if decoded else {}
+            self.last_http_probe = {"outcome": "invalid-health-payload", "status": status}
+            raise SmokeError("Application returned an invalid health payload")
+        return data
+
+    def diagnose(self, phase, destination):
+        report = {"phase": phase, "last_http_probe": self.last_http_probe, "containers": {}}
+        for label, name in (("app", self.app), ("postgres", self.db)):
+            entry = {"state": None, "log_categories": []}
+            report["containers"][label] = entry
+            try:
+                entry["state"] = self.container_state(name)
+                if entry["state"]:
+                    logs = docker("logs", "--tail", "80", name, check=False)
+                    if logs.returncode == 0:
+                        entry["log_categories"] = [
+                            category for category, pattern in LOG_CATEGORIES.items()
+                            if re.search(pattern, logs.stdout + logs.stderr, re.IGNORECASE)
+                        ]
+            except (OSError, ValueError, TypeError, SmokeError, subprocess.SubprocessError):
+                entry["diagnostic_error"] = "container diagnostic command failed"
+        output = json.dumps(report, sort_keys=True)
+        print(output, file=sys.stderr)
+        if destination:
+            Path(destination).write_text(output + "\n")
 
     def frontend(self):
         html = self.request("/", raw=True)
@@ -338,12 +467,18 @@ class Stack:
 
 
 @contextmanager
-def isolated(path, db):
+def isolated(path, db, diagnostics):
     stack = Stack(path, db)
     try:
         stack.configure()
         stack.start_db()
         yield stack
+    except Exception:
+        try:
+            stack.diagnose(path.name, diagnostics)
+        except OSError:
+            print("Could not save smoke diagnostics", file=sys.stderr)
+        raise
     finally:
         stack.cleanup()
 
@@ -355,15 +490,15 @@ def expected_ledger(source):
             for row in journal["entries"]]
 
 
-def qualify(image, db, upgrade, source, metadata, report):
+def qualify(image, db, upgrade, source, metadata, report, diagnostics=None):
     platform = json.loads(Path(metadata).read_text())
     expected = expected_ledger(Path(source))
     with tempfile.TemporaryDirectory() as tmp:
-        with isolated(Path(tmp) / "fresh", db) as stack:
+        with isolated(Path(tmp) / "fresh", db, diagnostics) as stack:
             result = stack.fresh(image, platform)
             assert stack.ledger() == expected
             stack.stop_app()
-        with isolated(Path(tmp) / "upgrade", db) as stack:
+        with isolated(Path(tmp) / "upgrade", db, diagnostics) as stack:
             stack.start_app(upgrade)
             stack.setup()
             before = stack.ledger()
@@ -385,5 +520,9 @@ if __name__ == "__main__":
     else:
         try:
             qualify(*sys.argv[1:])
-        except subprocess.CalledProcessError:
-            raise SystemExit("A disposable Docker command failed. Command output is withheld because it can contain fixture secrets.") from None
+        except SmokeError as error:
+            raise SystemExit(str(error)) from None
+        except subprocess.SubprocessError:
+            raise SystemExit("A disposable Docker command failed. See sanitized smoke diagnostics.") from None
+        except Exception as error:
+            raise SystemExit(f"Smoke harness failed ({type(error).__name__}). See sanitized smoke diagnostics.") from None
