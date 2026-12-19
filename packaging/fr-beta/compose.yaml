@@ -1,0 +1,52 @@
+services:
+  app:
+    image: ${APP_IMAGE:?Use the qualified app index digest}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${WEB_PORT:-6300}:3000"
+    environment:
+      NODE_ENV: production
+      APP_URL: ${APP_URL:-http://127.0.0.1:6300}
+      CLIENT_URL: ${APP_URL:-http://127.0.0.1:6300}
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: bookorbit
+      POSTGRES_USER: bookorbit
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Required}
+      JWT_SECRET: ${JWT_SECRET:?Required}
+      SETUP_BOOTSTRAP_TOKEN: ${SETUP_BOOTSTRAP_TOKEN:?Required}
+      AI_ENCRYPTION_KEY: ${AI_ENCRYPTION_KEY:?Required}
+      LIBRARY_BROWSE_ROOT: /books
+      METADATA_PROVIDER_DIRECTORY_URL: 'off'
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+    volumes:
+      - app:/data
+      - "${BOOKS_HOST_PATH:-./books}:/books:ro"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    stop_grace_period: 30s
+  postgres:
+    image: pgvector/pgvector:pg18-trixie@sha256:63e9cea029fb69c2afb405eadc3e39e40d0619028d7745d203c04fd3352d3f2d
+    environment:
+      POSTGRES_DB: bookorbit
+      POSTGRES_USER: bookorbit
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Required}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+volumes:
+  app:
+  postgres:

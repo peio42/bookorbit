@@ -1,0 +1,211 @@
+name: French Story Guides beta qualification
+
+on:
+  push:
+    branches: [build/fr-beta]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: story-guides-fr-packaging
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  gate:
+    if: github.repository == 'peio42/bookorbit' && github.ref == 'refs/heads/build/fr-beta' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      source: ${{ steps.review.outputs.source }}
+      publication: ${{ steps.review.outputs.publication }}
+      buildkit: ${{ steps.review.outputs.buildkit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate source and review gate
+        id: review
+        run: |
+          set -euo pipefail
+          . packaging/fr-beta/inputs.env
+          test "$SOURCE_SHA" = 16ffe2c8bfcded642937c5e46ab0fa68835b5e0f
+          git merge-base --is-ancestor "$SOURCE_SHA" HEAD
+          git diff --exit-code "$SOURCE_SHA" HEAD -- . ':!.github/workflows/fr-beta.yml' ':!packaging/fr-beta'
+          python3 -B packaging/fr-beta/test_oci.py
+          publication=$(python3 packaging/fr-beta/approval.py "$SOURCE_SHA")
+          printf 'source=%s\npublication=%s\nbuildkit=%s\n' "$SOURCE_SHA" "$publication" "$BUILDKIT_IMAGE" >> "$GITHUB_OUTPUT"
+
+  qualify:
+    needs: gate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 55
+    env:
+      ARCH: ${{ matrix.arch }}
+      SOURCE_SHA: ${{ needs.gate.outputs.source }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        id: builder
+        with:
+          driver-opts: image=${{ needs.gate.outputs.buildkit }}
+      - name: Install OCI transport
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends skopeo
+      - name: Build exact source and load qualified image
+        env:
+          BUILDER: ${{ steps.builder.outputs.name }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/oci" evidence
+          packaging/fr-beta/build.sh "$ARCH" "$RUNNER_TEMP/oci" "$BUILDER"
+          docker buildx prune --builder "$BUILDER" --all --force >/dev/null
+          mv "$RUNNER_TEMP/oci/"{node-index.json,build-inputs.txt,buildx-version.txt} evidence/
+          python3 packaging/fr-beta/oci.py --source "$SOURCE_SHA" --packaging "$GITHUB_SHA" prepare \
+            --arch "$ARCH" --archive "$RUNNER_TEMP/oci/image.tar" --layout "$RUNNER_TEMP/oci/layout" \
+            --runtime "$RUNNER_TEMP/oci/runtime" --metadata evidence/platform.json --base evidence/node-index.json
+          skopeo copy "oci:$RUNNER_TEMP/oci/runtime:qualified" "docker-daemon:fr-beta-qualified:$ARCH"
+          skopeo --version > evidence/skopeo-version.txt
+      - name: Fresh install, deterministic guide, persistence and 3.13.0 upgrade
+        run: |
+          set -euo pipefail
+          . packaging/fr-beta/inputs.env
+          docker pull --platform "linux/$ARCH" "$PG_IMAGE"
+          docker pull --platform "linux/$ARCH" "$UPGRADE_IMAGE"
+          printf '%s\n%s\n' "$PG_IMAGE" "$UPGRADE_IMAGE" > evidence/test-images.txt
+          python3 packaging/fr-beta/smoke.py "fr-beta-qualified:$ARCH" "$PG_IMAGE" "$UPGRADE_IMAGE" \
+            . evidence/platform.json evidence/smoke.json
+      - name: Scan image for vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: fr-beta-qualified:${{ matrix.arch }}
+          scanners: vuln
+          format: json
+          output: evidence/vulnerabilities.json
+          exit-code: '0'
+      - name: Enforce vulnerability gate
+        run: |
+          jq -e '[.Results[]?.Vulnerabilities[]? |
+            select((.Severity == "CRITICAL" or .Severity == "HIGH") and ((.FixedVersion // "") != ""))] | length == 0' \
+            evidence/vulnerabilities.json >/dev/null
+      - name: Scan image for secrets
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: fr-beta-qualified:${{ matrix.arch }}
+          scanners: secret
+          format: json
+          output: ${{ runner.temp }}/fr-beta-secret-scan.json
+          exit-code: '1'
+      - name: Record secret scan result
+        run: |
+          set -euo pipefail
+          jq -e '[.Results[]?.Secrets[]?] | length == 0' "$RUNNER_TEMP/fr-beta-secret-scan.json" >/dev/null
+          printf 'Image secret scan reported zero matches.\n' > evidence/secret-scan.txt
+          rm -- "$RUNNER_TEMP/fr-beta-secret-scan.json"
+      - name: Upload public-safe qualification data
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: evidence-${{ matrix.arch }}
+          path: evidence
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload qualified OCI only for a distribution-approved run
+        if: needs.gate.outputs.publication == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: image-${{ matrix.arch }}
+          path: ${{ runner.temp }}/oci/image.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  manifest:
+    needs: [gate, qualify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      digest: ${{ steps.digest.outputs.value }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: evidence-*
+          path: evidence
+      - name: Record exact candidate manifest
+        id: digest
+        env:
+          SOURCE_SHA: ${{ needs.gate.outputs.source }}
+        run: |
+          set -euo pipefail
+          digest=$(python3 packaging/fr-beta/oci.py --source "$SOURCE_SHA" --packaging "$GITHUB_SHA" index --evidence evidence --index manifest.json)
+          printf 'value=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          printf 'Qualified OCI index: `%s`\n' "$digest" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: qualified-index
+          path: manifest.json
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [gate, qualify, manifest]
+    if: needs.gate.outputs.publication == 'true' && github.repository == 'peio42/bookorbit' && github.ref == 'refs/heads/build/fr-beta' && github.event_name == 'push'
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: artifacts
+      - name: Reassemble and verify the qualified blobs
+        env:
+          SOURCE_SHA: ${{ needs.gate.outputs.source }}
+          QUALIFIED_DIGEST: ${{ needs.manifest.outputs.digest }}
+        run: |
+          set -euo pipefail
+          test "sha256:$(sha256sum artifacts/qualified-index/manifest.json | cut -d' ' -f1)" = "$QUALIFIED_DIGEST"
+          for arch in amd64 arm64; do
+            folder="artifacts/image-$arch"
+            python3 packaging/fr-beta/oci.py --source "$SOURCE_SHA" --packaging "$GITHUB_SHA" prepare \
+              --arch "$arch" --archive "$folder/image.tar" --layout "$folder/layout" --runtime "$folder/runtime" \
+              --metadata "$folder/platform.json" --base "artifacts/evidence-$arch/node-index.json"
+            cmp "$folder/platform.json" "artifacts/evidence-$arch/platform.json"
+            rm -- "$folder/image.tar"
+          done
+          digest=$(python3 packaging/fr-beta/oci.py --source "$SOURCE_SHA" --packaging "$GITHUB_SHA" index \
+            --evidence artifacts --layouts artifacts --destination "$RUNNER_TEMP/qualified")
+          test "$digest" = "$QUALIFIED_DIGEST"
+      - name: Install OCI transport
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends skopeo
+      - name: Publish exact qualified digest
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          QUALIFIED_DIGEST: ${{ needs.manifest.outputs.digest }}
+        run: packaging/fr-beta/publish.sh "$RUNNER_TEMP/qualified" "$QUALIFIED_DIGEST"
