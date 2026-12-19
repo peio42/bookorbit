@@ -171,6 +171,25 @@ def wait(condition, label, timeout=150):
     raise SmokeError(f"Timed out waiting for {label}")
 
 
+def guide_progress(response):
+    if not isinstance(response, dict) or not {"guide", "job"} <= response.keys():
+        raise SmokeError("Invalid Story Guide status response")
+    guide = response["guide"]
+    if guide is not None:
+        if not isinstance(guide, dict) or type(guide.get("format")) is not int or guide["format"] != 1:
+            raise SmokeError("Invalid Story Guide format")
+        return guide
+    job = response["job"]
+    if job is None:
+        return None
+    state = job.get("state") if isinstance(job, dict) else None
+    if state in ("paused", "failed"):
+        raise SmokeError(f"Scripted build ended in {state}")
+    if state not in ("queued", "running"):
+        raise SmokeError("Invalid Story Guide job state")
+    return None
+
+
 class Stack:
     def __init__(self, path, db_image):
         self.path = path
@@ -185,6 +204,7 @@ class Stack:
         self.setup_key = secrets.token_hex(32)
         self.creds = {"username": "beta-fixture", "password": "Aa1!" + secrets.token_hex(18)}
         self.last_http_probe = None
+        self.step = "database-startup"
 
     def configure(self):
         self.path.mkdir()
@@ -337,7 +357,7 @@ class Stack:
         return data
 
     def diagnose(self, phase, destination):
-        report = {"phase": phase, "last_http_probe": self.last_http_probe, "containers": {}}
+        report = {"phase": phase, "step": self.step, "last_http_probe": self.last_http_probe, "containers": {}}
         for label, name in (("app", self.app), ("postgres", self.db)):
             entry = {"state": None, "log_categories": []}
             report["containers"][label] = entry
@@ -390,14 +410,19 @@ class Stack:
         return self.sql("select hash || '|' || created_at from drizzle.__drizzle_migrations order by id").splitlines()
 
     def fresh(self, image, platform):
+        self.step = "application-startup"
         self.start_app(image)
+        self.step = "runtime-validation"
         versions = self.check_runtime(platform)
+        self.step = "frontend"
         self.frontend()
+        self.step = "account-setup"
         token = self.setup()
 
         def api(path, method="GET", body=None, **kw):
             return self.request("/api/v1/" + path, method, body, token=token, **kw)
 
+        self.step = "library-create"
         assert api("admin/ai/connections") == []
         library = api("libraries", "POST", {"name": "Synthetic beta library", "icon": "lucide:book-open", "folders": ["/books"],
                                            "watch": False, "readOnly": True, "allowedFormats": ["epub"]}, expected=201)["id"]
@@ -406,10 +431,13 @@ class Stack:
             history = api(f"scanner/libraries/{library}/scan-history")
             return history and history[0]["status"] == "completed"
 
+        self.step = "library-scan"
         wait(scan_done, "synthetic library scan", 150)
+        self.step = "book-discovery"
         books = api(f"libraries/{library}/books", "POST", {}, expected=201)
         assert books["total"] == 5
         paths = {book["title"]: f'books/{book["id"]}/story-guide' for book in books["items"]}
+        self.step = "eligibility"
         api("admin/ai/settings/features/story-guides", "PUT", {"enabled": True, "confirmPrivacy": True})
         for language in BOOKS:
             route = paths[f"Fixture-{language}"]
@@ -421,22 +449,18 @@ class Stack:
         french = paths["Fixture-fr"]
         text_key = api(french)["textKey"]
         assert re.fullmatch(r"[a-f0-9]{64}", text_key)
+        self.step = "scripted-provider-setup"
         self.start_mock(image)
         connection = api("admin/ai/connections", "POST", {"name": "Scripted fixture", "apiType": "openai-chat",
                          "baseUrl": "http://fixture:8080/v1", "maxParallel": 1}, expected=201)["id"]
         api("admin/ai/settings/slots", "PUT", {slot: {"connectionId": connection, "model": "fixture-text",
             "prices": {"input": 0, "output": 0}} for slot in ("fast", "careful")})
+        self.step = "guide-submit"
         api(french, "POST", {"kind": "build"}, expected=202)
 
-        def guide_done():
-            status = api(french)
-            if status["guide"]:
-                return status["guide"]
-            if status["job"] and status["job"]["status"] in ("failed", "paused", "cancelled"):
-                raise RuntimeError(f'Scripted build ended in {status["job"]["status"]}')
-            return None
-
-        wait(guide_done, "scripted French guide", 180)
+        self.step = "guide-poll"
+        wait(lambda: guide_progress(api(french)), "scripted French guide", 180)
+        self.step = "guide-artifact"
         import base64
 
         encoded = self.sql(f"select encode(payload, 'base64') from ai_artifacts where feature='story-guides' and subject_key='{text_key}'")
@@ -444,6 +468,7 @@ class Stack:
         assert guide["format"] == 1 and guide["language"] == "fr"
         assert {"Élodie", "Rémi"} <= {entity["name"] for entity in guide["entities"]}
         assert SUMMARY in [summary["text"] for summary in guide["summaries"]]
+        self.step = "recreation"
         self.stop_app()
         self.start_app(image)
         assert self.request("/api/v1/" + french, token=self.login())["guide"]["format"] == 1
@@ -496,14 +521,18 @@ def qualify(image, db, upgrade, source, metadata, report, diagnostics=None):
     with tempfile.TemporaryDirectory() as tmp:
         with isolated(Path(tmp) / "fresh", db, diagnostics) as stack:
             result = stack.fresh(image, platform)
+            stack.step = "fresh-migration-ledger"
             assert stack.ledger() == expected
+            stack.step = "fresh-shutdown"
             stack.stop_app()
         with isolated(Path(tmp) / "upgrade", db, diagnostics) as stack:
+            stack.step = "upgrade-source"
             stack.start_app(upgrade)
             stack.setup()
             before = stack.ledger()
             assert 0 < len(before) <= len(expected) and before == expected[:len(before)]
             stack.stop_app()
+            stack.step = "upgrade-target"
             stack.start_app(image)
             stack.login()
             stack.frontend()

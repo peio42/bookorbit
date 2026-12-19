@@ -37,6 +37,44 @@ class Fixture(BaseHTTPRequestHandler):
         pass
 
 
+class StoryGuidePollTest(unittest.TestCase):
+    def test_waits_for_queued_and_running_jobs_before_accepting_a_guide(self):
+        guide = {"format": 1}
+        responses = [
+            {"guide": None, "job": {"kind": "build", "state": "queued"}},
+            {"guide": None, "job": {"kind": "build", "state": "running", "phase": "names"}},
+            {"guide": guide, "job": None},
+        ]
+        with patch.object(smoke.time, "sleep"), patch.object(smoke, "guide_progress", wraps=smoke.guide_progress) as progress:
+            samples = iter(responses)
+            self.assertEqual(smoke.wait(lambda: smoke.guide_progress(next(samples)), "guide"), guide)
+            self.assertEqual(progress.call_count, len(responses))
+
+    def test_stops_on_paused_and_failed_jobs_without_exposing_provider_details(self):
+        for state in ("paused", "failed"):
+            with self.subTest(state=state):
+                response = {"guide": None, "job": {"state": state, "reason": "credential-canary"}}
+                with self.assertRaisesRegex(smoke.SmokeError, f"^Scripted build ended in {state}$"):
+                    smoke.guide_progress(response)
+
+    def test_rejects_malformed_story_guide_responses(self):
+        for response in (
+            [],
+            {"job": None},
+            {"guide": None},
+            {"guide": None, "job": {"status": "running"}},
+            {"guide": None, "job": {"state": "credential-canary"}},
+            {"guide": None, "job": []},
+            {"guide": {"format": 2}, "job": None},
+        ):
+            with self.subTest(response=response):
+                with self.assertRaisesRegex(smoke.SmokeError, "^Invalid Story Guide"):
+                    smoke.guide_progress(response)
+
+    def test_empty_status_can_wait(self):
+        self.assertIsNone(smoke.guide_progress({"guide": None, "job": None}))
+
+
 class SmokeHttpTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -166,6 +204,7 @@ class SmokeHttpTest(unittest.TestCase):
             self.assertEqual(json.loads(output.read_text()), json.loads(stderr.getvalue()))
             self.assertNotIn("canary", output.read_text())
             evidence = json.loads(output.read_text())
+            self.assertEqual(evidence["step"], "database-startup")
             self.assertEqual(evidence["last_http_probe"], {"outcome": "connection-refused"})
             for name in ("app", "postgres"):
                 self.assertEqual(evidence["containers"][name]["state"],
