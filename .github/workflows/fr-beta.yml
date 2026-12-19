@@ -81,7 +81,7 @@ jobs:
           python3 packaging/fr-beta/oci.py --source "$SOURCE_SHA" --packaging "$GITHUB_SHA" prepare \
             --arch "$ARCH" --archive "$RUNNER_TEMP/oci/image.tar" --layout "$RUNNER_TEMP/oci/layout" \
             --runtime "$RUNNER_TEMP/oci/runtime" --metadata evidence/platform.json --base evidence/node-index.json \
-            --attestation-dir evidence/attestations
+            --attestation-dir evidence/attestations --diagnostics evidence/attestation-diagnostics.jsonl
           skopeo copy "oci:$RUNNER_TEMP/oci/runtime:qualified" "docker-daemon:fr-beta-qualified:$ARCH"
           skopeo --version > evidence/skopeo-version.txt
       - name: Fresh install, deterministic guide, persistence and 3.13.0 upgrade
@@ -120,6 +120,14 @@ jobs:
           jq -e '[.Results[]?.Secrets[]?] | length == 0' "$RUNNER_TEMP/fr-beta-secret-scan.json" >/dev/null
           printf 'Image secret scan reported zero matches.\n' > evidence/secret-scan.txt
           rm -- "$RUNNER_TEMP/fr-beta-secret-scan.json"
+      - name: Retain OCI binding diagnostics even when qualification fails
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: oci-diagnostics-${{ matrix.arch }}
+          path: evidence/attestation-diagnostics.jsonl
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Upload public-safe qualification data
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
