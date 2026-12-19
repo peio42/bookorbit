@@ -18,6 +18,8 @@ def approved(source):
         "peio42/bookorbit", "refs/heads/build/fr-beta", "push"
     ):
         raise ValueError("Unexpected workflow event or repository")
+    if (os.environ["GITHUB_ACTOR"], os.environ["GITHUB_TRIGGERING_ACTOR"]) != ("peio42", "peio42"):
+        raise ValueError("Only the fork owner may authorize the beta workflow")
     if git("rev-parse", "HEAD") != os.environ["GITHUB_SHA"]:
         raise ValueError("Checkout does not match the push")
     if not Path(APPROVAL).exists():

@@ -21,6 +21,7 @@ docker buildx imagetools inspect --raw "$NODE_IMAGE" > "$out/node-index.json"
 docker buildx version > "$out/buildx-version.txt"
 (
   cd "$context"
+  printf 'node_base=%s\nbuildkit=%s\nsbom_generator=%s\n' "$NODE_IMAGE" "$BUILDKIT_IMAGE" "$SBOM_IMAGE"
   sha256sum Dockerfile pnpm-lock.yaml package.json server/requirements/kobo-cloudscraper.txt
 ) > "$out/build-inputs.txt"
 docker buildx build --builder "$builder" --platform "linux/$arch" \
@@ -30,5 +31,5 @@ docker buildx build --builder "$builder" --platform "linux/$arch" \
   --label "org.opencontainers.image.documentation=https://github.com/peio42/bookorbit/blob/$head/packaging/fr-beta/README.md" \
   --label "org.opencontainers.image.revision=$SOURCE_SHA" \
   --label "io.github.peio42.packaging.revision=$head" \
-  --attest type=provenance,mode=min --attest type=sbom \
+  --attest type=provenance,mode=min --attest "type=sbom,generator=$SBOM_IMAGE" \
   --output "type=oci,oci-mediatypes=true,dest=$out/image.tar" "$context"

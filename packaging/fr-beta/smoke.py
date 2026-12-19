@@ -323,15 +323,18 @@ class Stack:
                 "guide_format": 1, "guide_language": "fr", "guide_persisted_after_recreation": True, "runtime": versions}
 
     def cleanup(self):
-        for name in (self.app, self.mock, self.db):
-            if docker("inspect", name, check=False).returncode == 0:
-                docker("stop", "-t", "30", name)
-                docker("rm", name)
-        for volume in (self.app_volume, self.db_volume):
-            if docker("volume", "inspect", volume, check=False).returncode == 0:
-                docker("volume", "rm", volume)
-        if docker("network", "inspect", self.name, check=False).returncode == 0:
-            docker("network", "rm", self.name)
+        owned = [(("container",), name) for name in (self.app, self.mock, self.db)]
+        owned.extend((("volume",), name) for name in (self.app_volume, self.db_volume))
+        owned.append((("network",), self.name))
+        for kind, name in owned:
+            if docker(*kind, "inspect", name, check=False).returncode == 0:
+                if kind == ("container",):
+                    docker("stop", "-t", "30", name, check=False)
+                    docker(*kind, "rm", "--force", name, check=False)
+                else:
+                    docker(*kind, "rm", name, check=False)
+        if any(docker(*kind, "inspect", name, check=False).returncode == 0 for kind, name in owned):
+            raise RuntimeError("Owned disposable Docker resources remain after cleanup")
 
 
 @contextmanager

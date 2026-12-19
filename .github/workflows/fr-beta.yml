@@ -17,7 +17,7 @@ defaults:
 
 jobs:
   gate:
-    if: github.repository == 'peio42/bookorbit' && github.ref == 'refs/heads/build/fr-beta' && github.event_name == 'push'
+    if: github.repository == 'peio42/bookorbit' && github.ref == 'refs/heads/build/fr-beta' && github.event_name == 'push' && github.actor == 'peio42' && github.triggering_actor == 'peio42'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -168,7 +168,7 @@ jobs:
 
   publish:
     needs: [gate, qualify, manifest]
-    if: needs.gate.outputs.publication == 'true' && github.repository == 'peio42/bookorbit' && github.ref == 'refs/heads/build/fr-beta' && github.event_name == 'push'
+    if: needs.gate.outputs.publication == 'true' && github.repository == 'peio42/bookorbit' && github.ref == 'refs/heads/build/fr-beta' && github.event_name == 'push' && github.actor == 'peio42' && github.triggering_actor == 'peio42'
     permissions:
       contents: read
       packages: write
